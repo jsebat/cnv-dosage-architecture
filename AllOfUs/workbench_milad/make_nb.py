@@ -27,7 +27,7 @@ import pandas as pd
 
 REPO_URL   = 'https://github.com/jsebat/cnv-dosage-architecture.git'   # Jon 2026-11-19: code moved here (same history)
 BRANCH     = 'main'
-PIN_COMMIT = '2e638c1'         # Jon 2026-11-24: one recurrent-CNV genotyper (Molly's, recurrentCNVgenotyping/aou), rerun in section 17; run_fig3 audit fixed. Before: bdfcf29 (Jon 2026-11-23: Fig. 3 joint model + gene-based association (HANDOFF_Milad_Fig3.md). Before: 4b64136 (Jon 2026-11-18: sex strata fix (numeric match). ce1ce67 _nosd fix (additivity rerun done). sv/prep/main(all,eur) c4e09df; gridjoint 05fa65b; burden/main_rest b97150f)
+PIN_COMMIT = 'c5d188c'         # Jon 2026-11-25: every probe/gene P exported + gene-level pLoF SNV classes (section 18, HANDOFF_Milad_LoF_export.md). Before: 2e638c1 (Jon 2026-11-24: one recurrent-CNV genotyper (Molly's, recurrentCNVgenotyping/aou), rerun in section 17; run_fig3 audit fixed. Before: bdfcf29 (Jon 2026-11-23: Fig. 3 joint model + gene-based association (HANDOFF_Milad_Fig3.md). Before: 4b64136 (Jon 2026-11-18: sex strata fix (numeric match). ce1ce67 _nosd fix (additivity rerun done). sv/prep/main(all,eur) c4e09df; gridjoint 05fa65b; burden/main_rest b97150f)
 
 HOME = os.path.expanduser('~')                 # /home/dataproc on the Spark app, /home/jupyter on a plain JupyterLab app
 REPO = f'{HOME}/repos/cnv-growth-bmi'
@@ -1065,6 +1065,257 @@ assert not bad, 'fix the export audit first'
 for kind, folder in [('export', 'export_aggregate'), ('fig3_export', 'export_aggregate_fig3')]:
     T = f"{DATASETS[DS]['tar']}_{kind}_{time.strftime('%Y%m%d')}.tar.gz"
     sh(f'cd {DRUN} && tar czf {T} {folder} && sha256sum {T} > {T}.sha256 && ls -la {T}* && gsutil cp {T} {T}.sha256 {BUCKET_GS}/')
+""")
+
+md(r"""## 18. All probe / gene P values and gene-level LoF (Jon 2026-11-25, commit `c5d188c`, `AllOfUs/HANDOFF_Milad_LoF_export.md`)
+New export rule: every probe and gene row keeps its t and P; on rows with 1–20 carriers (or a count recoverable by subtraction) the count,
+beta, SE and frequency are withheld. Nothing is refit except the gene step with the pLoF table (18.6). **Ask AoU support whether t/P for rows
+with 1–20 carriers is within the dissemination policy before downloading anything from this section** (Jon asks for this check).
+
+Before this section: `PIN_COMMIT = 'c5d188c'` (section 1), rerun sections **1, 2, 4, 6 and 7**, section 8 once (for `mask()`) and the
+**config cell of section 14** (the filled configs then carry `genes.min_carriers = 1` and `genes.plof`).
+
+- 18.1 configs. The probe export reads a results *view* holding only `taskA_gwas` (hard links): `export_aggregate.py` walks the whole results
+  folder, which also holds `fig3/` (crash), `gene_assoc/` and the pre-2e638c1 loci/grid/joint tables.
+- 18.2 probe export + audit, 18.3 gene DEL/DUP export (WGS and arrays; minutes each, run in the cell).
+- 18.4 pLoF checks (WGS): Hail, VAT/MatrixTable paths, VAT columns, `FT` coding → paste. 18.5a-b pre-filter the VAT; 18.5c-d patched script, chr22 timing run; 18.5e full run (background).
+- 18.6 gene step with the pLoF table (WGS; rewrites `gene_assoc/` in place after a backup) + export. 18.7 package. Five tarballs.""")
+code(r"""
+# 18.1 configs for the all-P exports; nothing here refits anything
+assert COMMIT.startswith('c5d188c'), f'code at {COMMIT}: pin c5d188c and rerun sections 1, 2, 4, 6, 7 and the section 14 config cell'
+TAGP = 'allP_20261130'; AP = {}
+for ds in ['wgs', 'array']:
+    D = DATASETS[ds]; c_ = json.load(open(f"{CODE}/{D['cfg']}"))
+    assert c_['genes'].get('min_carriers') == 1 and 'plof' in c_['genes'], f'{ds}: rerun section 6 (wgs) / the section 14 config cell (array)'
+    W = f"{D['run']}/{TAGP}"; os.makedirs(f'{W}/logs', exist_ok=True)
+    R0 = os.path.expandvars(c_['results_dir'])
+    strata_ = [s for s in c_['strata'] if os.path.isdir(f'{R0}/{s}/taskA_gwas')]
+    view = f'{W}/results_probe'                  # hard links to results/<stratum>/taskA_gwas only (no extra disk)
+    if not os.path.isdir(view):
+        for s in strata_:
+            os.makedirs(f'{view}/{s}'); sh(f'cp -al {R0}/{s}/taskA_gwas {view}/{s}/taskA_gwas')
+    cp_ = dict(json.loads(json.dumps(c_)), results_dir=view, export_dir=f'{W}/export_probe')
+    cg_ = json.loads(json.dumps(c_)); cg_['genes'].update(min_carriers=1, plof='', export_dir=f'{W}/export_genes')
+    A_ = dict(W=W, R0=R0, strata=strata_, cfg_probe=D['cfg'].replace('_filled.json', f'_{TAGP}_probe_filled.json'),
+              cfg_genes=D['cfg'].replace('_filled.json', f'_{TAGP}_genes_filled.json'))
+    json.dump(cp_, open(f"{CODE}/{A_['cfg_probe']}", 'w'), indent=1); json.dump(cg_, open(f"{CODE}/{A_['cfg_genes']}", 'w'), indent=1)
+    AP[ds] = A_
+    print(ds, '| results', R0, '| probe strata', strata_, '| min_cell', c_['min_cell'])
+
+def run_cfg(ds, cfg, steps, log):
+    rc = sh(f"cd {CODE} && {sys.executable} run_pipeline.py --config {cfg} --steps {steps} > {log} 2>&1", check=False)
+    if rc:
+        x = open(log, errors='replace').read().splitlines()
+        k = next((n for n, l in enumerate(x) if l.startswith('Traceback')), max(0, len(x) - 20))
+        print('\n'.join(l[:250] for l in x[k:k + 30] if '\t' not in l)); raise RuntimeError(f'{ds}: {steps} failed (log {log})')
+""")
+code(r"""
+# 18.2 probe export (minutes) + audit: counts never 1..20; on withheld rows only T and P are shown. Safe to paste.
+import re
+STATS_SHOWN = {'T', 'P'}
+# probe annotations, not counts (cnv_gwas_qt.py): N = stratum size (one value per file), segdup/KEEP/INDEP/GROUP/REF_PROBE flags and ids,
+# lead_* region START/END/n_probes (probes, not people), GWS, TYPE, known_locus. Every other column must be withheld on a withheld row.
+ANNOT = {'CHR', 'BP', 'N', 'segdup', 'KEEP', 'INDEP', 'GROUP', 'REF_PROBE', 'GWS', 'TYPE', 'known_locus', 'START', 'END', 'n_probes'}
+for ds in ['wgs', 'array']:
+    A_ = AP[ds]; E_ = f"{A_['W']}/export_probe"
+    if not os.path.exists(E_):
+        run_cfg(ds, A_['cfg_probe'], 'export', f"{A_['W']}/logs/export_probe.log")
+    cols, nrow, nwh, bad = set(), 0, 0, []
+    for f in glob.glob(f'{E_}/**/sumstats_*.tsv.gz', recursive=True) + glob.glob(f'{E_}/**/lead_*.tsv', recursive=True):
+        d = pd.read_csv(f, sep='\t', dtype=str); cols |= set(d.columns); nrow += len(d)
+        if pd.to_numeric(d.get('NCNVs'), errors='coerce').between(1, 20).any(): bad.append(f'count 1..20: {f}')
+        if 'stats_withheld' not in d.columns: bad.append(f'no stats_withheld: {f}'); continue
+        w = d.stats_withheld == '1'; nwh += int(w.sum())
+        if d.N.nunique() != 1: bad.append(f'N is not one value (stratum size) in {f}')
+        for c in [c for c in d.columns if c not in STATS_SHOWN | ANNOT | {'NCNVs', 'stats_withheld'}]:
+            if (w & pd.to_numeric(d[c], errors='coerce').notna()).any(): bad.append(f'{c} shown on a withheld row: {f}')
+        if (w & ~d.NCNVs.isin(['<=20', 'suppressed'])).any(): bad.append(f'NCNVs shown on a withheld row: {f}')
+    COUNT = re.compile(r'^(n|N)$|^n_|_n$|^N_|carrier|count|^ncnv|^n[A-Z]', re.I); NOT_COUNT = re.compile(r'^n_probes$|^noloci_|^(mean|sd)_count$', re.I)
+    for f in glob.glob(f'{E_}/**/*.tsv', recursive=True) + glob.glob(f'{E_}/**/*.tsv.gz', recursive=True):
+        d = pd.read_csv(f, sep='\t', dtype=str, low_memory=False)
+        for c in [c for c in d.columns if COUNT.search(str(c)) and not NOT_COUNT.search(str(c))]:
+            if pd.to_numeric(d[c], errors='coerce').between(1, 20).any(): bad.append(f'{c} 1..20: {f}')
+    print(f'=== {ds} probe export | columns {sorted(cols)} | probe rows {nrow} | withheld (T, P only) {nwh}')
+    print('\n'.join('VIOLATION ' + b for b in bad) or 'OK: no 1-20 counts; withheld rows show only T and P')
+    sh(f'find {E_} -type f | grep -i -E "pheno|genotype|\\.cnv" || echo "OK: no person-level file names"; du -sh {E_}; find {E_} -type f | wc -l', check=False)
+""")
+code(r"""
+# 18.3 gene DEL/DUP export (minutes; same in-Workbench gene tables as section 16, new rule). Log must end with AUDIT OK.
+for ds in ['wgs', 'array']:
+    A_ = AP[ds]; E_ = f"{A_['W']}/export_genes"; L_ = f"{A_['W']}/logs/export_genes.log"
+    if not os.path.exists(E_):
+        run_cfg(ds, A_['cfg_genes'], 'genes_export', L_)
+    last = open(L_).read().strip().splitlines()[-2:]
+    print(ds, '|', last[-1]); assert 'AUDIT OK' in last[-1], f'{ds}: gene export audit not OK'
+    sh(f'head -2 {E_}/EXPORT_MANIFEST.txt; du -sh {E_}', check=False)
+""")
+code(r"""
+# 18.4a pLoF paths (WGS; seconds, no Hail) -> paste. The CDR is a mounted bucket: list only the two folders needed
+# (exome/splitMT and aux/vat); a wildcard over exome/* or a recursive glob walks thousands of shard files and hangs.
+import importlib.util, gzip
+print('hail installed:', importlib.util.find_spec('hail') is not None, '| java:', shutil.which('java'))
+SNP = f'{V9}/snpindel'
+sh(f'ls {SNP}/exome/splitMT; ls {SNP}/aux/vat', check=False)      # the two folders only: globbing exome/*/* walks thousands of shard files
+VAT = f'{SNP}/aux/vat/vat_complete.bgz.tsv.gz'
+MT = ([f'{SNP}/exome/splitMT/{x}' for x in sorted(os.listdir(f'{SNP}/exome/splitMT')) if x.endswith('.mt')] or [None])[0]
+print('VAT ->', VAT); print('MT  ->', MT)
+if VAT:
+    hdr = gzip.open(VAT, 'rt').readline().rstrip('\n').split('\t')       # header line only
+    need = ['vid', 'gene_symbol', 'consequence', 'is_canonical_transcript', 'gvs_all_af']
+    print('VAT columns:', len(hdr), '| missing of the five the script needs:', [c for c in need if c not in hdr])
+    print('VAT columns like gene/consequence/canonical/af:', [c for c in hdr if re.search(r'gene|conseq|canon|_af$|^vid', c)])
+""")
+code(r"""
+# 18.4b MatrixTable schema + FT coding (WGS; Hail, a few minutes) -> paste. Set MT by hand if 18.4a printed None.
+# Schema and partition count are read from metadata only; FT shares come from one 200-kb window (proportions only).
+import hail as hl
+hl.init(default_reference='GRCh38', idempotent=True, spark_conf={'spark.driver.memory': f"{int(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 2**30 * .6)}g"})
+mt_ = hl.read_matrix_table(MT)
+print('entry fields:', {k: str(v.dtype) for k, v in mt_.entry.items()}); print('row fields:', list(mt_.row)); print('partitions:', mt_.n_partitions())
+if 'FT' in mt_.entry:
+    w_ = hl.filter_intervals(mt_, [hl.parse_locus_interval('chr22:20000000-20200000')])
+    gt_ = w_.GT if 'GT' in w_.entry else hl.vds.lgt_to_gt(w_.LGT, w_.LA)
+    cnt = w_.aggregate_entries(hl.agg.filter(gt_.is_non_ref(), hl.agg.counter(hl.str(w_.FT))))
+    tot = sum(cnt.values()); print('FT among non-ref genotypes, chr22:20.0-20.2 Mb:', {k: f'{v / tot:.1%}' for k, v in cnt.items()})
+""")
+code(r"""
+# 18.4c sizes + VAT row format (WGS; ~1-3 min) -> paste. Decides the run plan for 18.5. Prints variant annotations only
+# (vid, consequence, canonical flag, gene), no allele frequencies and no person-level value.
+print('CPUs:', os.cpu_count(), '| RAM GB:', round(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 2**30))
+sh(f'findmnt -no SOURCE,FSTYPE -T {V9} || mount | grep cdrv9; ls -l {VAT} {VAT}.tbi; which tabix bcftools plink2 gsutil', check=False)
+sh(f'tabix -l {VAT} | head -30 | tr "\\n" " "', check=False)
+ix = {c: hdr.index(c) for c in ['vid', 'gene_symbol', 'consequence', 'is_canonical_transcript', 'gvs_all_af']}
+canon, shown, nread, af_ok = set(), 0, 0, True
+with gzip.open(VAT, 'rt') as fh:
+    next(fh)
+    for l in fh:
+        nread += 1; r = l.rstrip('\n').split('\t'); canon.add(r[ix['is_canonical_transcript']])
+        try: float(r[ix['gvs_all_af']])
+        except ValueError: af_ok = af_ok and r[ix['gvs_all_af']] == ''
+        if shown < 4 and re.search('stop_gained|frameshift', r[ix['consequence']]):
+            print({k: r[i] for k, i in ix.items() if k != 'gvs_all_af'}); shown += 1
+        if shown >= 4 or nread >= 3_000_000: break
+print('rows read:', nread, '| is_canonical_transcript values:', sorted(canon)[:10], '| gvs_all_af all numeric or empty:', af_ok)
+""")
+code(r"""
+# 18.5a pre-filter the VAT (WGS; background, ~20-60 min). The VAT is one 188-GB bgzip file; Hail would scan it in full on every pass.
+# tabix streams each chromosome in parallel (24 jobs) and awk keeps canonical-transcript pLoF rows (the script's four classes, split on
+# ',' or '&') with gvs_all_af < 0.01. Output: a small plain TSV with the five columns the script reads. Variant annotations only.
+PLOF_DIR = f'{RUN}/{TAGP}/plof'; os.makedirs(f'{PLOF_DIR}/vat_parts', exist_ok=True)
+VAT_PLOF = f'{PLOF_DIR}/vat_plof.tsv'
+CONS = 'stop_gained,frameshift_variant,splice_acceptor_variant,splice_donor_variant'
+c_ = {k: hdr.index(k) + 1 for k in ['vid', 'gene_symbol', 'consequence', 'is_canonical_transcript', 'gvs_all_af']}
+awk_ = ("BEGIN{n=split(cons,cl,\",\"); for(i=1;i<=n;i++) C[cl[i]]=1} "
+        f"${c_['is_canonical_transcript']}==\"true\" && ${c_['gene_symbol']}!=\"\" && ${c_['gvs_all_af']}!=\"\" && ${c_['gvs_all_af']}+0<0.01 "
+        f"{{m=split(${c_['consequence']},q,/[,&]/); for(i=1;i<=m;i++) if(q[i] in C){{print ${c_['vid']},${c_['gene_symbol']},q[i],\"true\",${c_['gvs_all_af']}; next}}}}")
+open(f'{PLOF_DIR}/vat_filter.awk', 'w').write(awk_)
+open(f'{PLOF_DIR}/vat_filter.sh', 'w').write(f'''set -e
+cd {PLOF_DIR}
+tabix -l {VAT} | xargs -P 24 -I CHR sh -c 'tabix {VAT} CHR | awk -F"\\t" -v OFS="\\t" -v cons={CONS} -f vat_filter.awk > vat_parts/CHR.tsv && touch vat_parts/CHR.done'
+printf 'vid\\tgene_symbol\\tconsequence\\tis_canonical_transcript\\tgvs_all_af\\n' > {VAT_PLOF}.tmp
+for c in $(tabix -l {VAT}); do cat vat_parts/$c.tsv >> {VAT_PLOF}.tmp; done
+mv {VAT_PLOF}.tmp {VAT_PLOF}; echo VAT_FILTER_DONE
+''')
+if not os.path.exists(VAT_PLOF):
+    sh(f'cd {PLOF_DIR} && nohup bash vat_filter.sh > vat_filter.log 2>&1 &')
+""")
+code(r"""
+# 18.5b VAT filter progress / result (safe to paste: variant and gene totals only)
+nd = len(glob.glob(f'{PLOF_DIR}/vat_parts/*.done')); print('chromosomes done:', nd, '/ 24 |', open(f'{PLOF_DIR}/vat_filter.log').read()[-300:])
+if os.path.exists(VAT_PLOF):
+    d_ = pd.read_csv(VAT_PLOF, sep='\t', dtype=str)
+    print('pLoF variant rows:', len(d_), '| distinct variants:', d_.vid.nunique(), '| genes:', d_.gene_symbol.nunique())
+    print(d_.consequence.value_counts().to_dict()); print('vids like', d_.vid.iloc[0], '| chromosomes:', d_.vid.str.split('-').str[0].nunique())
+""")
+code(r"""
+# 18.5c patched copy of plof_carriers_aou.py (Workbench only; Jon's checkout is not touched) + timing run on chr22 (background).
+# Patches: (1) VAT read as bgzip when the name contains .bgz (the CDR file ends in .tsv.gz); (2) the closing counts read the written
+# file instead of recomputing the whole pipeline twice; (3) --region restricts the MatrixTable to one interval (timing test);
+# (4) the carrier table is built from the re-keyed table (the original select() referred to the old one: Hail source mismatch).
+# Rerunnable: a chr22 log without EXIT 0 is cleared and the run restarts.
+src_ = open(f'{CODE}/plof_carriers_aou.py').read()
+P1 = ('force_bgz=a.vat.endswith(".bgz")', 'force_bgz=(".bgz" in a.vat)')
+P2 = ('n = e.count(); g = len(e.aggregate(hl.agg.collect_as_set(e.symbol)))',
+      'import pandas as _pd; _d = _pd.read_csv(a.out, sep="\\t", dtype=str); n = len(_d); g = _d.symbol.nunique()')
+P3 = ('mt = hl.read_matrix_table(a.mt)',
+      'mt = hl.read_matrix_table(a.mt)\n    if a.region: mt = hl.filter_intervals(mt, [hl.parse_locus_interval(a.region)])')
+P4 = ('a = ap.parse_args()', 'ap.add_argument("--region", default="")\n    a = ap.parse_args()')
+P5 = ('e = e.key_by().select(IID=hl.str(e.s), symbol=e.symbol).distinct()',      # select() used fields of the pre-key_by table
+      'e = e.key_by(); e = e.select(IID=hl.str(e.s), symbol=e.symbol).key_by("IID", "symbol").distinct()')
+for o, n_ in [P1, P2, P3, P4, P5]:
+    assert src_.count(o) == 1, f'patch target not found: {o}'; src_ = src_.replace(o, n_)
+import shlex
+PLOF_PY = f'{PLOF_DIR}/plof_carriers_aou_patched.py'; open(PLOF_PY, 'w').write(src_)
+mem_ = int(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 2**30 * .6)
+ph_wgs = os.path.expandvars(json.load(open(f"{CODE}/{DATASETS['wgs']['cfg']}"))['pheno_table'])
+def plof_cmd(out, log, region=''):
+    return (f'cd {PLOF_DIR} && (date "+START %s"; PYSPARK_SUBMIT_ARGS="--driver-memory {mem_}g pyspark-shell" {sys.executable} {PLOF_PY} '
+            f'--vat {VAT_PLOF} --mt {MT} --people {ph_wgs} --out {out}' + (f' --region {region}' if region else '') +
+            f'; echo EXIT $?; date "+END %s") > {log} 2>&1')
+assert os.path.exists(VAT_PLOF), 'run 18.5a/b first'
+L22 = f'{PLOF_DIR}/plof_chr22.log'
+if os.path.exists(L22) and 'EXIT 0' not in open(L22).read():
+    os.rename(L22, L22 + '.failed'); sh(f'rm -rf {PLOF_DIR}/plof_carriers_chr22.tsv.gz', check=False)
+if not os.path.exists(L22):
+    sh('nohup sh -c ' + shlex.quote(plof_cmd(f'{PLOF_DIR}/plof_carriers_chr22.tsv.gz', f'{PLOF_DIR}/plof_chr22.log', 'chr22')) + ' &')
+""")
+code(r"""
+# 18.5d progress / result (safe to paste: shares, run time and large totals only; the people-without-srWGS count is rounded when small)
+def plof_status(log):
+    x = open(log, errors='replace').read().splitlines(); t = {}
+    for l in x:
+        m = re.match(r'people in --people: (\d+); with short-read WGS genotypes: (\d+)', l)
+        if m:
+            a_, b_ = int(m[1]), int(m[2]); miss = a_ - b_
+            print(f'srWGS share: {b_ / a_:.2%} | people without srWGS genotypes:', 0 if miss == 0 else '<=20' if miss <= 20 else round(miss, -1))
+        elif l.startswith(('START ', 'END ')): t[l.split()[0]] = int(l.split()[1])
+        elif l.startswith(('pLoF carrier x gene pairs', 'WARNING', 'EXIT')) or re.search(r'Error|Exception', l) or l.startswith('Traceback'):
+            print(l[:300])
+    print('minutes:', round(((t.get('END') or time.time()) - t['START']) / 60, 1) if 'START' in t else '?', '(running)' if 'END' not in t else '')
+    print('--- last lines (no tables):'); print('\n'.join(l[:200] for l in x[-3:] if '\t' not in l))
+for lg in ['plof_chr22.log', 'plof_full.log']:
+    if os.path.exists(f'{PLOF_DIR}/{lg}'): print('===', lg); plof_status(f'{PLOF_DIR}/{lg}')
+""")
+code(r"""
+# 18.5e full pLoF run (WGS; background). Only after the chr22 run ended with EXIT 0, and only if its srWGS share is 100%.
+# The run time scales roughly with the MatrixTable size: expect ~40x the chr22 minutes (chr22 holds ~2-2.5% of exome variants).
+PLOF_OUT = f'{PLOF_DIR}/plof_carriers_wgs.tsv.gz'
+lg_ = open(f'{PLOF_DIR}/plof_chr22.log').read(); assert 'EXIT 0' in lg_ and 'WARNING' not in lg_ and not os.path.exists(PLOF_OUT)
+sh('nohup sh -c ' + shlex.quote(plof_cmd(PLOF_OUT, f'{PLOF_DIR}/plof_full.log')) + ' &')
+""")
+code(r"""
+# 18.6 gene step with the pLoF table (WGS, ~10 min) + export. Only if 18.5d shows a 100% srWGS share for the full run. gene_assoc/ is rewritten in place:
+# it is copied first to <run>/allP_20261130/gene_assoc_pre_plof (outside results/, never exported); DEL/DUP rows must come out identical.
+import numpy as np
+PLOF_DIR = f'{RUN}/{TAGP}/plof'; PLOF_OUT = f'{PLOF_DIR}/plof_carriers_wgs.tsv.gz'   # again here: the kernel may have restarted during 18.5e
+A_ = AP['wgs']; R0 = A_['R0']; BK = f"{A_['W']}/gene_assoc_pre_plof"
+assert os.path.exists(PLOF_OUT) and 'pLoF carrier x gene pairs' in open(f'{PLOF_DIR}/plof_full.log').read(), 'run 18.5e first'
+if not os.path.isdir(BK):
+    for s in A_['strata']:
+        if os.path.isdir(f'{R0}/{s}/gene_assoc'): os.makedirs(f'{BK}/{s}'); sh(f'cp -a {R0}/{s}/gene_assoc {BK}/{s}/')
+c_ = json.load(open(f"{CODE}/{A_['cfg_genes']}")); c_['genes'].update(plof=PLOF_OUT, export_dir=f"{A_['W']}/export_genes_plof")
+CFG_PLOF = A_['cfg_genes'].replace('_genes_filled.json', '_genes_plof_filled.json'); json.dump(c_, open(f'{CODE}/{CFG_PLOF}', 'w'), indent=1)
+if not glob.glob(f'{R0}/all/gene_assoc/*/gene_assoc.tsv.gz') or 'PLOF' not in set(pd.read_csv(glob.glob(f'{R0}/all/gene_assoc/*/gene_assoc.tsv.gz')[0], sep='\t', usecols=['dosage']).dosage):
+    run_cfg('wgs', CFG_PLOF, 'genes', f"{A_['W']}/logs/genes_plof.log")
+same = True
+for f in glob.glob(f'{BK}/*/gene_assoc/*/gene_assoc.tsv.gz'):
+    o = pd.read_csv(f, sep='\t', dtype={'entrez': str}); n = pd.read_csv(f.replace(BK, R0), sep='\t', dtype={'entrez': str})
+    n = n[n.dosage.isin(['DEL', 'DUP'])]; k_ = ['entrez', 'dosage']
+    m = o.merge(n, on=k_, suffixes=('', '_n')); same &= len(m) == len(o) == len(n) and np.allclose(m.t, m.t_n, equal_nan=True)
+print('DEL/DUP rows identical to the earlier gene tables:', same)
+for f in sorted(glob.glob(f'{R0}/*/gene_assoc/*/run_info.json')):
+    i = json.load(open(f)); print(os.path.relpath(f, R0), '| N', i['N'], '| rows DEL/DUP/PLOF/LOF', i.get('rows_DEL'), i.get('rows_DUP'), i.get('rows_PLOF'), i.get('rows_LOF'), '| pLoF genes', i.get('plof_genes'))
+E_ = c_['genes']['export_dir']; L_ = f"{A_['W']}/logs/export_genes_plof.log"
+if not os.path.exists(E_): run_cfg('wgs', CFG_PLOF, 'genes_export', L_)
+last = open(L_).read().strip().splitlines()[-1]; print(last); assert 'AUDIT OK' in last
+""")
+code(r"""
+# 18.7 package (set DS). AoU support (2026-12-02) restated the general policy; packaged under its written rules (counts 1..20 withheld, none derivable). Download one tarball per hour; scp to the shared results folder.
+DS = 'wgs'                              # 'wgs' | 'array'
+W = AP[DS]['W']; tar_ = DATASETS[DS]['tar']
+for kind in ['export_probe', 'export_genes'] + (['export_genes_plof'] if DS == 'wgs' and os.path.exists(f'{W}/export_genes_plof') else []):
+    T = f"{tar_}_allP_{kind.replace('export_', '')}_{time.strftime('%Y%m%d')}.tar.gz"
+    sh(f'cd {W} && tar czf {T} {kind} && sha256sum {T} > {T}.sha256 && ls -la {T}* && gsutil cp {T} {T}.sha256 {BUCKET_GS}/')
 """)
 
 nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
