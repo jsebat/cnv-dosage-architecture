@@ -1274,6 +1274,7 @@ def plof_status(log):
             print(l[:300])
     print('minutes:', round(((t.get('END') or time.time()) - t['START']) / 60, 1) if 'START' in t else '?', '(running)' if 'END' not in t else '')
     print('--- last lines (no tables):'); print('\n'.join(l[:200] for l in x[-3:] if '\t' not in l))
+PLOF_DIR = f'{RUN}/{TAGP}/plof'                    # also set in 18.5a (not needed after a restart)
 for lg in ['plof_chr22.log', 'plof_full.log']:
     if os.path.exists(f'{PLOF_DIR}/{lg}'): print('===', lg); plof_status(f'{PLOF_DIR}/{lg}')
 """)
