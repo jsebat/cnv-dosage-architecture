@@ -1,5 +1,6 @@
 """Build sacks2026_aou_workbench.ipynb: a restartable notebook for the Sacks 2026 All of Us run (HANDOFF_Milad.md Part B)."""
-import json, sys, uuid
+import json, sys, uuid, os
+SH_PREFILTER = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vat_prefilter_plof.sh')).read()   # embedded in 19.1
 
 cells = []
 def md(s): cells.append({"cell_type": "markdown", "id": uuid.uuid4().hex[:8], "metadata": {}, "source": s.strip("\n")})
@@ -1316,6 +1317,162 @@ W = AP[DS]['W']; tar_ = DATASETS[DS]['tar']
 for kind in ['export_probe', 'export_genes'] + (['export_genes_plof'] if DS == 'wgs' and os.path.exists(f'{W}/export_genes_plof') else []):
     T = f"{tar_}_allP_{kind.replace('export_', '')}_{time.strftime('%Y%m%d')}.tar.gz"
     sh(f'cd {W} && tar czf {T} {kind} && sha256sum {T} > {T}.sha256 && ls -la {T}* && gsutil cp {T} {T}.sha256 {BUCKET_GS}/')
+""")
+
+md(r"""## 19. pLoF genes matched on Ensembl gene_id; variants counted for every gene they hit (Jon 2026-12-02)
+- 19.1–19.2 VAT pre-filter again with `gene_id` (`vat_prefilter_plof.sh`, also in the repo; ~20–60 min). The 12-hour carrier scan is **not** rerun.
+- 19.3–19.4 rescan only the variants whose canonical transcripts hit two or more genes (the first run kept one gene per variant), reading only
+  the MatrixTable partitions that hold them, and write every (person, gene) pair.
+- 19.5 carrier table v2: first-run pairs + rescan pairs, genes mapped to the pipeline's refGene genes through Ensembl gene_id → HGNC current
+  symbol (previous symbols, then aliases; the lab's rule in `concordance/.../bmi_gtex_analysis.py`), falling back to the VAT symbol. Prints
+  where the unmatched genes went (gene totals only) → paste.
+- 19.6 gene step with the v2 table + export (AUDIT OK); 19.7 package.""")
+code(r"""
+# 19.1 VAT pre-filter v2 (WGS; background, ~20-60 min): same filter as 18.5a, plus the Ensembl gene_id column. Variant annotations only.
+import subprocess
+PLOF_DIR = f'{RUN}/{TAGP}/plof'; SNP = f'{V9}/snpindel'; VAT = f'{SNP}/aux/vat/vat_complete.bgz.tsv.gz'
+VAT2 = f'{PLOF_DIR}/vat_plof_v2.tsv'; SH2 = f'{PLOF_DIR}/vat_prefilter_plof.sh'
+open(SH2, 'w').write(r'''""" + SH_PREFILTER + r"""''')
+if os.path.exists(VAT2): print('already done:', VAT2)
+elif subprocess.run(['pgrep', '-f', 'vat_prefilter_plof.sh'], capture_output=True).returncode == 0: print('already running')
+else: sh(f'nohup bash {SH2} {VAT} {VAT2} 24 > {PLOF_DIR}/vat_filter_v2.log 2>&1 &')
+""")
+code(r"""
+# 19.2 v2 pre-filter result -> paste (variant and gene totals only). Writes the multi-gene subset for 19.3.
+print(open(f'{PLOF_DIR}/vat_filter_v2.log').read()[-400:])
+if os.path.exists(VAT2):
+    v2 = pd.read_csv(VAT2, sep='\t', dtype=str); v2['gene_id'] = v2.gene_id.str.replace(r'\.\d+$', '', regex=True)
+    v1n = sum(1 for _ in open(f'{PLOF_DIR}/vat_plof.tsv')) - 1
+    print('rows', len(v2), '(first pre-filter', v1n, ') | distinct variants', v2.vid.nunique(), '| symbols', v2.gene_symbol.nunique(),
+          '| gene_ids', v2.gene_id.nunique(), '| rows without gene_id', int(v2.gene_id.isna().sum()), '| gene_id like', v2.gene_id.dropna().iloc[0])
+    print('symbols with >1 gene_id:', int((v2.groupby('gene_symbol').gene_id.nunique() > 1).sum()),
+          '| gene_ids with >1 symbol:', int((v2.groupby('gene_id').gene_symbol.nunique() > 1).sum()))
+    ng = v2.groupby('vid').gene_symbol.nunique(); multi = set(ng[ng > 1].index)
+    VAT_MG = f'{PLOF_DIR}/vat_plof_multigene.tsv'; v2[v2.vid.isin(multi)].to_csv(VAT_MG, sep='\t', index=False)
+    print('variants hitting >= 2 genes:', len(multi), '| their rows:', int(v2.vid.isin(multi).sum()), '->', VAT_MG)
+""")
+code(r"""
+# 19.3 rescan of the multi-gene variants (WGS; background). Patched copy v2 of plof_carriers_aou.py (Workbench only): the 18.5c fixes, plus
+# (a) one row per (person, variant gene): the VAT is grouped to a set of (symbol, gene_id) per variant and exploded, distinct on
+#     (IID, symbol, gene_id) -- Jon 2026-12-02: count a variant for every gene whose canonical transcript it hits;
+# (b) --prune: filter_intervals to the VAT loci, so only the MatrixTable partitions holding them are read.
+import shlex
+src_ = open(f'{CODE}/plof_carriers_aou.py').read()
+PATCH2 = [
+    ('force_bgz=a.vat.endswith(".bgz")', 'force_bgz=(".bgz" in a.vat)'),
+    ('n = e.count(); g = len(e.aggregate(hl.agg.collect_as_set(e.symbol)))',
+     'import pandas as _pd; _d = _pd.read_csv(a.out, sep="\\t", dtype=str); n = len(_d); g = _d.symbol.nunique()'),
+    ('a = ap.parse_args()', 'ap.add_argument("--region", default=""); ap.add_argument("--prune", action="store_true")\n    a = ap.parse_args()'),
+    ('v = v.select("gene_symbol").distinct()',
+     'v = v.group_by("locus", "alleles").aggregate(genes=hl.agg.collect_as_set(hl.struct(symbol=v.gene_symbol, gene_id=v.gene_id)))'),
+    ('mt = hl.read_matrix_table(a.mt)',
+     'mt = hl.read_matrix_table(a.mt)\n    if a.region: mt = hl.filter_intervals(mt, [hl.parse_locus_interval(a.region)])\n'
+     '    if a.prune: mt = hl.filter_intervals(mt, [hl.utils.Interval(l, l, includes_start=True, includes_end=True) for l in v.aggregate(hl.agg.collect_as_set(v.locus))])'),
+    ('mt = mt.annotate_rows(symbol=v[mt.row_key].gene_symbol)', 'mt = mt.annotate_rows(genes=v[mt.row_key].genes)'),
+    ('e = mt.entries().select("symbol")\n    e = e.key_by().select(IID=hl.str(e.s), symbol=e.symbol).distinct()',
+     'e = mt.entries().select("genes")\n    e = e.key_by(); e = e.select(IID=hl.str(e.s), g=e.genes).explode("g")\n'
+     '    e = e.select(IID=e.IID, symbol=e.g.symbol, gene_id=e.g.gene_id).key_by("IID", "symbol", "gene_id").distinct()')]
+for o, n_ in PATCH2:
+    assert src_.count(o) == 1, f'patch target not found: {o}'; src_ = src_.replace(o, n_)
+PLOF_PY2 = f'{PLOF_DIR}/plof_carriers_aou_patched_v2.py'; open(PLOF_PY2, 'w').write(src_)
+mem_ = int(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 2**30 * .6)
+ph_wgs = os.path.expandvars(json.load(open(f"{CODE}/{DATASETS['wgs']['cfg']}"))['pheno_table'])
+VAT_MG = f'{PLOF_DIR}/vat_plof_multigene.tsv'; MG_OUT = f'{PLOF_DIR}/plof_carriers_multigene.tsv.gz'; MG_LOG = f'{PLOF_DIR}/plof_multigene.log'
+assert os.path.exists(VAT_MG), 'run 19.2 first'
+if os.path.exists(MG_LOG) and 'EXIT 0' not in open(MG_LOG).read() and 'END ' in open(MG_LOG).read():
+    os.rename(MG_LOG, MG_LOG + '.failed'); sh(f'rm -rf {MG_OUT}', check=False)
+if not os.path.exists(MG_LOG):
+    cmd_ = (f'cd {PLOF_DIR} && (date "+START %s"; PYSPARK_SUBMIT_ARGS="--driver-memory {mem_}g pyspark-shell" {sys.executable} {PLOF_PY2} '
+            f'--vat {VAT_MG} --mt {MT} --people {ph_wgs} --out {MG_OUT} --prune; echo EXIT $?; date "+END %s") > {MG_LOG} 2>&1')
+    sh('nohup sh -c ' + shlex.quote(cmd_) + ' &')
+""")
+code(r"""
+# 19.4 rescan progress / result -> paste (plof_status is defined in 18.5d; rerun that cell first after a kernel restart)
+plof_status(f'{PLOF_DIR}/plof_multigene.log')
+""")
+code(r"""
+# 19.5 carrier table v2 + where the unmatched pLoF genes went -> paste (gene totals; pair totals rounded; no per-gene counts).
+import sys, numpy as np
+sys.path.insert(0, CODE); from conga_axes_qt import load_genes
+A_ = AP['wgs']; R0 = A_['R0']; C_ = json.load(open(f"{CODE}/{A_['cfg_genes']}"))
+PLOF_OUT = f'{PLOF_DIR}/plof_carriers_wgs.tsv.gz'; PLOF_V2 = f'{PLOF_DIR}/plof_carriers_wgs_v2.tsv.gz'
+assert 'EXIT 0' in open(f'{PLOF_DIR}/plof_multigene.log').read(), 'run 19.3 first'
+rnd = lambda x: 0 if x == 0 else '<=20' if x <= 20 else int(round(x, -1))
+# pipeline genes (refGene, the gene step's own list) and the HGNC map (lab rule: previous symbols before aliases)
+U, _, _ = load_genes(os.path.normpath(os.path.join(CODE, C_['grid']['exons'])))
+hg = pd.read_csv(os.path.normpath(os.path.join(CODE, '..', '..', 'concordance', 'hgnc_map.tsv')), sep='\t', dtype=str)
+cur = set(hg.symbol); ens2sym = {e: s for e, s in zip(hg.ensembl_gene_id, hg.symbol) if isinstance(e, str)}; alias = {}
+for col in ('prev_symbol', 'alias_symbol'):
+    for s, v in zip(hg.symbol, hg[col]):
+        if isinstance(v, str):
+            for a_ in v.split('|'): alias.setdefault(a_, s)
+canon = lambda s: s if s in cur else alias.get(s, s)
+U['csym'] = U.symbol.map(canon); vc_ = U.csym.value_counts()
+csym2ent = {s: e for s, e in zip(U.csym, U.entrez) if vc_[s] == 1}           # current symbol -> entrez, unambiguous only
+sym2ent = dict(zip(U.symbol, U.entrez))                                         # the first run's route (VAT symbol = refGene symbol)
+# VAT genes: (symbol, gene_id) -> entrez by gene_id, else by symbol
+v2 = pd.read_csv(VAT2, sep='\t', dtype=str); v2['gene_id'] = v2.gene_id.str.replace(r'\.\d+$', '', regex=True)
+G = v2[['gene_symbol', 'gene_id']].drop_duplicates().rename(columns={'gene_symbol': 'symbol'})
+G['ent_gid'] = G.gene_id.map(lambda g: csym2ent.get(ens2sym.get(g)) if isinstance(g, str) else None)
+G['ent_sym'] = G.symbol.map(sym2ent); G['entrez'] = G.ent_gid.fillna(G.ent_sym)
+print('VAT pLoF genes (symbol, gene_id):', len(G), '| by gene_id and symbol, same gene:', int((G.ent_gid.notna() & (G.ent_gid == G.ent_sym)).sum()),
+      '| gene_id only:', int((G.ent_gid.notna() & G.ent_sym.isna()).sum()), '| symbol only:', int((G.ent_gid.isna() & G.ent_sym.notna()).sum()),
+      '| different genes (gene_id used):', int((G.ent_gid.notna() & G.ent_sym.notna() & (G.ent_gid != G.ent_sym)).sum()),
+      '| neither (not in the pipeline gene list):', int(G.entrez.isna().sum()))
+# carrier pairs: first run (IID, symbol; gene_id from the VAT when the symbol has one) + rescan (IID, symbol, gene_id)
+s2g = v2.groupby('gene_symbol').gene_id.agg(lambda x: x.iloc[0] if x.nunique() == 1 else None)
+old = pd.read_csv(PLOF_OUT, sep='\t', dtype=str); old['gene_id'] = old.symbol.map(s2g)
+mg = pd.read_csv(f'{PLOF_DIR}/plof_carriers_multigene.tsv.gz', sep='\t', dtype=str); mg['gene_id'] = mg.gene_id.str.replace(r'\.\d+$', '', regex=True)
+new = pd.concat([old, mg[['IID', 'symbol', 'gene_id']]]).drop_duplicates(['IID', 'symbol', 'gene_id'])
+new = new.merge(G[['symbol', 'gene_id', 'entrez']], on=['symbol', 'gene_id'], how='left')
+nf = new.entrez.isna() & new.symbol.isin(sym2ent); new.loc[nf, 'entrez'] = new.loc[nf, 'symbol'].map(sym2ent)   # symbols with no single gene_id
+new[new.entrez.notna()].drop_duplicates(['IID', 'entrez'])[['IID', 'entrez', 'symbol']].to_csv(PLOF_V2, sep='\t', index=False)
+print('carrier x gene pairs: first run', rnd(len(old)), '| added by the multi-gene rescan', rnd(len(new) - len(old)), '| v2 table ->', PLOF_V2)
+# where the first run's unmatched genes went, per trait, in the 'all' stratum (the gene step's own sample: finite trait, covariates present)
+php = f'{R0}/all/stratum_pheno.tsv' if os.path.exists(f'{R0}/all/stratum_pheno.tsv') else os.path.expandvars(C_['pheno_table'])
+ph0 = pd.read_csv(php, sep='\t', dtype={'IID': str})
+gid_ent = dict(zip(zip(G.symbol, G.gene_id), G.ent_gid))
+for t, T in C_['traits'].items():
+    ph = ph0[np.isfinite(pd.to_numeric(ph0[T['column']], errors='coerce'))].dropna(subset=T['numeric'] + T['factors'])
+    Nri = json.load(open(f'{R0}/all/gene_assoc/{t}/run_info.json'))['N']; A = set(ph.IID)
+    print(f'=== {t} | analysis set {len(A)} (gene step N {Nri}: {"match" if len(A) == Nri else "MISMATCH"})')
+    o = old.assign(inA=old.IID.isin(A)).groupby('symbol').agg(inA=('inA', 'any'), gene_id=('gene_id', 'first'))
+    o['m_sym'] = o.index.isin(sym2ent.keys()); o['m_gid'] = [gid_ent.get((s, g)) is not None for s, g in zip(o.index, o.gene_id)]
+    n_old = int((o.m_sym & o.inA).sum()); un = o[~(o.m_sym & o.inA)]
+    print(f'first run: carrier genes {len(o)} | counted by the gene step {n_old} | not counted {len(un)}, of which:')
+    print('  carriers all outside the analysis set (symbol matched):', int((un.m_sym & ~un.inA).sum()))
+    print('  recovered by gene_id (carriers in the analysis set):  ', int((~un.m_sym & un.m_gid & un.inA).sum()))
+    print('  recovered by gene_id, but carriers all outside the set:', int((~un.m_sym & un.m_gid & ~un.inA).sum()))
+    print('  not in the pipeline gene list, carriers in the set:    ', int((~un.m_sym & ~un.m_gid & un.inA).sum()))
+    print('  not in the pipeline gene list, carriers all outside:   ', int((~un.m_sym & ~un.m_gid & ~un.inA).sum()))
+    nv = pd.read_csv(PLOF_V2, sep='\t', dtype=str); print('v2 table: genes with a carrier in the analysis set (expected pLoF genes):', nv[nv.IID.isin(A)].entrez.nunique())
+""")
+code(r"""
+# 19.6 gene step with the v2 pLoF table (WGS, ~10 min) + export to export_genes_plof_v2. gene_assoc/ is rewritten in place (the DEL/DUP backup
+# from 18.6 stays in gene_assoc_pre_plof); DEL/DUP rows must come out identical, and the export log must end with AUDIT OK.
+import numpy as np
+A_ = AP['wgs']; R0 = A_['R0']; BK = f"{A_['W']}/gene_assoc_pre_plof"; PLOF_V2 = f'{RUN}/{TAGP}/plof/plof_carriers_wgs_v2.tsv.gz'
+assert os.path.exists(PLOF_V2) and os.path.isdir(BK), 'run 19.5 (and 18.6) first'
+c_ = json.load(open(f"{CODE}/{A_['cfg_genes']}")); c_['genes'].update(plof=PLOF_V2, export_dir=f"{A_['W']}/export_genes_plof_v2")
+CFG_PLOF2 = A_['cfg_genes'].replace('_genes_filled.json', '_genes_plof_v2_filled.json'); json.dump(c_, open(f'{CODE}/{CFG_PLOF2}', 'w'), indent=1)
+if json.load(open(f'{R0}/all/gene_assoc/bmi/run_info.json')).get('plof_table') != os.path.basename(PLOF_V2):
+    run_cfg('wgs', CFG_PLOF2, 'genes', f"{A_['W']}/logs/genes_plof_v2.log")
+same = True
+for f in glob.glob(f'{BK}/*/gene_assoc/*/gene_assoc.tsv.gz'):
+    o = pd.read_csv(f, sep='\t', dtype={'entrez': str}); n = pd.read_csv(f.replace(BK, R0), sep='\t', dtype={'entrez': str})
+    n = n[n.dosage.isin(['DEL', 'DUP'])]; k_ = ['entrez', 'dosage']
+    m = o.merge(n, on=k_, suffixes=('', '_n')); same &= len(m) == len(o) == len(n) and np.allclose(m.t, m.t_n, equal_nan=True)
+print('DEL/DUP rows identical to the earlier gene tables:', same)
+for f in sorted(glob.glob(f'{R0}/*/gene_assoc/*/run_info.json')):
+    i = json.load(open(f)); print(os.path.relpath(f, R0), '| N', i['N'], '| rows DEL/DUP/PLOF/LOF', i.get('rows_DEL'), i.get('rows_DUP'), i.get('rows_PLOF'), i.get('rows_LOF'), '| pLoF genes', i.get('plof_genes'), '|', i.get('plof_table'))
+E_ = c_['genes']['export_dir']; L_ = f"{A_['W']}/logs/export_genes_plof_v2.log"
+if not os.path.exists(E_): run_cfg('wgs', CFG_PLOF2, 'genes_export', L_)
+last = open(L_).read().strip().splitlines()[-1]; print(last); assert 'AUDIT OK' in last
+""")
+code(r"""
+# 19.7 package the v2 pLoF gene export (WGS). scp to the shared results folder.
+W = AP['wgs']['W']; T = f"{DATASETS['wgs']['tar']}_allP_genes_plof_v2_{time.strftime('%Y%m%d')}.tar.gz"
+sh(f'cd {W} && tar czf {T} export_genes_plof_v2 && sha256sum {T} > {T}.sha256 && ls -la {T}* && gsutil cp {T} {T}.sha256 {BUCKET_GS}/')
 """)
 
 nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
